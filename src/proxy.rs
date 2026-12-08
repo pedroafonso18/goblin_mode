@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, path::PathBuf};
 
 use axum::{
     Router,
@@ -11,12 +11,19 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{control::ControlSocket, experiment::Experiments};
 
 #[derive(Clone)]
 struct Proxy {
     target: Authority,
     client: Client<HttpConnector, Body>,
+    experiments: Experiments,
 }
 
 pub fn parse_http_origin(value: &str) -> Result<Authority, &'static str> {
@@ -44,15 +51,56 @@ pub fn parse_http_origin(value: &str) -> Result<Authority, &'static str> {
     Ok(authority.clone())
 }
 
-pub async fn serve(target: Authority, listen: SocketAddr) -> io::Result<()> {
+pub async fn serve(
+    target: Authority,
+    listen: SocketAddr,
+    socket_path: Option<PathBuf>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(listen).await?;
     let listen_address = listener.local_addr()?;
+    let control = ControlSocket::bind(socket_path)?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+
+    let shutdown = CancellationToken::new();
+    let experiments = Experiments::default();
     let client = Client::builder(TokioExecutor::new()).build_http();
     eprintln!("Proxy listening on http://{listen_address} for http://{target}");
-    let app = Router::new()
-        .fallback(forward_request)
-        .with_state(Proxy { target, client });
-    axum::serve(listener, app).await
+    eprintln!("Control socket: {}", control.path().display());
+
+    let app = Router::new().fallback(forward_request).with_state(Proxy {
+        target,
+        client,
+        experiments: experiments.clone(),
+    });
+    let http =
+        axum::serve(listener, app).with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let servers = async {
+        tokio::try_join!(
+            async { http.await },
+            control.serve(experiments.clone(), shutdown.clone())
+        )?;
+        Ok(())
+    };
+    tokio::pin!(servers);
+
+    let shutdown_signal = async {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+    tokio::select! {
+        result = &mut servers => {
+            experiments.shutdown();
+            result
+        }
+        _ = shutdown_signal => {
+            experiments.shutdown();
+            shutdown.cancel();
+            servers.await
+        }
+    }
 }
 
 async fn forward_request(
@@ -74,6 +122,7 @@ async fn forward_request(
     remove_connection_specific_headers(request.headers_mut());
     request.headers_mut().remove(header::HOST);
 
+    proxy.experiments.delay_request().await;
     let mut response = proxy.client.request(request).await.map_err(|error| {
         eprintln!("Upstream request failed: {error}");
         (StatusCode::BAD_GATEWAY, "Upstream request failed")

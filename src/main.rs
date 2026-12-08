@@ -1,4 +1,6 @@
 mod cli;
+mod control;
+mod experiment;
 mod proxy;
 
 use std::process::ExitCode;
