@@ -1,4 +1,6 @@
-use std::{io, net::SocketAddr, path::PathBuf};
+mod response_body;
+
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -14,16 +16,25 @@ use hyper_util::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
+    sync::Semaphore,
+    time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{control::ControlSocket, experiment::Experiments};
+use crate::{
+    control::ControlSocket,
+    experiment::Experiments,
+    limits::{MAX_IN_FLIGHT_REQUESTS, UPSTREAM_TIMEOUT},
+};
+
+use self::response_body::ResponseBody;
 
 #[derive(Clone)]
 struct Proxy {
     target: Authority,
     client: Client<HttpConnector, Body>,
     experiments: Experiments,
+    request_slots: Arc<Semaphore>,
 }
 
 pub fn parse_http_origin(value: &str) -> Result<Authority, &'static str> {
@@ -58,7 +69,7 @@ pub async fn serve(
 ) -> io::Result<()> {
     let listener = TcpListener::bind(listen).await?;
     let listen_address = listener.local_addr()?;
-    let control = ControlSocket::bind(socket_path)?;
+    let control = ControlSocket::bind(socket_path, format!("http://{target}"))?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
@@ -72,6 +83,7 @@ pub async fn serve(
         target,
         client,
         experiments: experiments.clone(),
+        request_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
     });
     let http =
         axum::serve(listener, app).with_graceful_shutdown(shutdown.clone().cancelled_owned());
@@ -122,13 +134,24 @@ async fn forward_request(
     remove_connection_specific_headers(request.headers_mut());
     request.headers_mut().remove(header::HOST);
 
+    let permit = proxy.request_slots.try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Proxy request limit reached",
+        )
+    })?;
     proxy.experiments.delay_request().await;
-    let mut response = proxy.client.request(request).await.map_err(|error| {
+
+    let deadline = Instant::now() + UPSTREAM_TIMEOUT;
+    let upstream = timeout_at(deadline, proxy.client.request(request))
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Upstream request timed out"))?;
+    let mut response = upstream.map_err(|error| {
         eprintln!("Upstream request failed: {error}");
         (StatusCode::BAD_GATEWAY, "Upstream request failed")
     })?;
     remove_connection_specific_headers(response.headers_mut());
-    Ok(response.map(Body::new))
+    Ok(response.map(|body| Body::new(ResponseBody::new(Body::new(body), deadline, permit))))
 }
 
 fn upstream_uri(request_uri: &Uri, target: Authority) -> Option<Uri> {

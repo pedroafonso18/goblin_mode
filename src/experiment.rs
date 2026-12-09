@@ -11,6 +11,8 @@ use tokio::{
     time::{self, Instant},
 };
 
+use crate::limits::{MAX_DELAY, MAX_EXPERIMENT_DURATION};
+
 #[derive(Clone, Default)]
 pub struct Experiments {
     state: Arc<Mutex<ExperimentState>>,
@@ -60,6 +62,7 @@ pub fn parse_milliseconds(value: &str) -> Result<NonZeroU32, &'static str> {
 
 impl Experiments {
     pub fn start(&self, delay: Duration, duration: Duration) -> io::Result<RunningExperiment> {
+        validate_latency(delay, duration)?;
         let mut state = self.state.lock().expect("experiment state lock poisoned");
         if state.shutting_down {
             return Err(io::Error::other("proxy is shutting down"));
@@ -140,6 +143,28 @@ impl Experiments {
     }
 }
 
+pub fn validate_latency(delay: Duration, duration: Duration) -> io::Result<()> {
+    if delay.is_zero() || delay > MAX_DELAY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "delay must be greater than zero and at most {} ms",
+                MAX_DELAY.as_millis()
+            ),
+        ));
+    }
+    if duration.is_zero() || duration > MAX_EXPERIMENT_DURATION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "duration must be greater than zero and at most {} ms",
+                MAX_EXPERIMENT_DURATION.as_millis()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl ExperimentState {
     fn finish(&mut self, reason: EndReason) {
         if let Some(active) = self.active.take() {
@@ -174,7 +199,7 @@ mod tests {
     async fn deadline_releases_waiting_requests() {
         let experiments = Experiments::default();
         let mut run = experiments
-            .start(Duration::from_secs(20), Duration::from_secs(2))
+            .start(MAX_DELAY, Duration::from_secs(2))
             .unwrap();
         let started = Instant::now();
 
@@ -188,7 +213,7 @@ mod tests {
     async fn cancellation_releases_waiting_requests() {
         let experiments = Experiments::default();
         let mut run = experiments
-            .start(Duration::from_secs(20), Duration::from_secs(30))
+            .start(MAX_DELAY, Duration::from_secs(30))
             .unwrap();
         let started = Instant::now();
         let cancel = async {
@@ -200,6 +225,26 @@ mod tests {
 
         assert_eq!(Instant::now() - started, Duration::from_secs(1));
         assert_eq!(run.wait().await, EndReason::Cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejects_settings_outside_limits_before_starting() {
+        let experiments = Experiments::default();
+        let step = Duration::from_millis(1);
+
+        assert!(experiments.start(Duration::ZERO, step).is_err());
+        assert!(experiments.start(MAX_DELAY + step, step).is_err());
+        assert!(experiments.start(step, Duration::ZERO).is_err());
+        assert!(
+            experiments
+                .start(step, MAX_EXPERIMENT_DURATION + step)
+                .is_err()
+        );
+
+        let experiment = experiments
+            .start(MAX_DELAY, MAX_EXPERIMENT_DURATION)
+            .unwrap();
+        assert_eq!(experiment.id, 1);
     }
 
     #[tokio::test(start_paused = true)]

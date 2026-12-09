@@ -20,26 +20,40 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-use crate::experiment::{EndReason, Experiments};
+use crate::{
+    experiment::{EndReason, Experiments, validate_latency},
+    limits::{MAX_DELAY, MAX_EXPERIMENT_DURATION, MAX_IN_FLIGHT_REQUESTS, UPSTREAM_TIMEOUT},
+};
 
 type Connection = Framed<UnixStream, LinesCodec>;
 
 pub struct ControlSocket {
     listener: UnixListener,
     path: PathBuf,
+    target: String,
     _temporary_directory: Option<TempDir>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
-    Start {
-        delay_ms: NonZeroU32,
-        duration_ms: NonZeroU32,
-    },
-    Cancel {
-        id: u64,
-    },
+    Start(LatencyRequest),
+    Preview(LatencyRequest),
+    Cancel { id: u64 },
+}
+
+#[derive(Deserialize, Serialize)]
+struct LatencyRequest {
+    delay_ms: NonZeroU32,
+    duration_ms: NonZeroU32,
+}
+
+impl LatencyRequest {
+    fn durations(&self) -> (Duration, Duration) {
+        let delay = Duration::from_millis(u64::from(self.delay_ms.get()));
+        let duration = Duration::from_millis(u64::from(self.duration_ms.get()));
+        (delay, duration)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -47,11 +61,23 @@ enum Command {
 enum Status {
     Started { id: u64 },
     Finished { reason: EndReason },
+    Preview(LatencyPreview),
     Rejected { message: String },
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct LatencyPreview {
+    pub target: String,
+    pub delay_ms: NonZeroU32,
+    pub duration_ms: NonZeroU32,
+    pub max_delay_seconds: u64,
+    pub max_duration_seconds: u64,
+    pub max_in_flight_requests: usize,
+    pub upstream_timeout_seconds: u64,
+}
+
 impl ControlSocket {
-    pub fn bind(path: Option<PathBuf>) -> io::Result<Self> {
+    pub fn bind(path: Option<PathBuf>, target: String) -> io::Result<Self> {
         let (path, temporary_directory) = match path {
             Some(path) => (path, None),
             None => {
@@ -84,6 +110,7 @@ impl ControlSocket {
         let socket = Self {
             listener,
             path,
+            target,
             _temporary_directory: temporary_directory,
         };
         fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
@@ -105,7 +132,7 @@ impl ControlSocket {
                 _ = shutdown.cancelled() => break,
                 result = self.listener.accept() => {
                     let (stream, _) = result?;
-                    connections.spawn(handle_connection(framed(stream), experiments.clone()));
+                    connections.spawn(handle_connection(framed(stream), experiments.clone(), self.target.clone()));
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
             }
@@ -127,29 +154,20 @@ pub async fn run_network_latency(
     duration_ms: NonZeroU32,
 ) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let stream = UnixStream::connect(path).await.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "could not connect to control socket {}: {error}",
-                path.display()
-            ),
-        )
-    })?;
-    let mut connection = framed(stream);
+    let mut connection = connect(path).await?;
 
     send(
         &mut connection,
-        &Command::Start {
+        &Command::Start(LatencyRequest {
             delay_ms,
             duration_ms,
-        },
+        }),
     )
     .await?;
     let id = match receive(&mut connection).await? {
         Status::Started { id } => id,
         Status::Rejected { message } => return Err(io::Error::other(message)),
-        Status::Finished { .. } => {
+        _ => {
             return Err(io::Error::other("proxy did not acknowledge the experiment"));
         }
     };
@@ -180,31 +198,54 @@ pub async fn run_network_latency(
             reason: EndReason::Shutdown,
         } => println!("Experiment {id} ended because the proxy shut down"),
         Status::Rejected { message } => return Err(io::Error::other(message)),
-        Status::Started { .. } => {
+        _ => {
             return Err(io::Error::other("unexpected experiment status from proxy"));
         }
     }
     Ok(())
 }
 
-async fn handle_connection(mut connection: Connection, experiments: Experiments) -> io::Result<()> {
-    let command = time::timeout(Duration::from_secs(5), receive(&mut connection)).await??;
-    let Command::Start {
+pub async fn preview_network_latency(
+    path: &Path,
+    delay_ms: NonZeroU32,
+    duration_ms: NonZeroU32,
+) -> io::Result<LatencyPreview> {
+    let mut connection = connect(path).await?;
+    let request = LatencyRequest {
         delay_ms,
         duration_ms,
-    } = command
-    else {
-        return send(
-            &mut connection,
-            &Status::Rejected {
-                message: "expected an experiment to start".into(),
-            },
-        )
-        .await;
+    };
+    send(&mut connection, &Command::Preview(request)).await?;
+    match receive(&mut connection).await? {
+        Status::Preview(preview) => Ok(preview),
+        Status::Rejected { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other("unexpected preview status from proxy")),
+    }
+}
+
+async fn handle_connection(
+    mut connection: Connection,
+    experiments: Experiments,
+    target: String,
+) -> io::Result<()> {
+    let command = time::timeout(Duration::from_secs(5), receive(&mut connection)).await??;
+    let request = match command {
+        Command::Start(request) => request,
+        Command::Preview(request) => {
+            return send(&mut connection, &preview_status(target, request)).await;
+        }
+        Command::Cancel { .. } => {
+            return send(
+                &mut connection,
+                &Status::Rejected {
+                    message: "expected an experiment to start".into(),
+                },
+            )
+            .await;
+        }
     };
 
-    let delay = Duration::from_millis(u64::from(delay_ms.get()));
-    let duration = Duration::from_millis(u64::from(duration_ms.get()));
+    let (delay, duration) = request.durations();
     let mut experiment = match experiments.start(delay, duration) {
         Ok(experiment) => experiment,
         Err(error) => {
@@ -231,6 +272,37 @@ async fn handle_connection(mut connection: Connection, experiments: Experiments)
         }
     };
     send(&mut connection, &Status::Finished { reason }).await
+}
+
+fn preview_status(target: String, request: LatencyRequest) -> Status {
+    let (delay, duration) = request.durations();
+    if let Err(error) = validate_latency(delay, duration) {
+        return Status::Rejected {
+            message: error.to_string(),
+        };
+    }
+    Status::Preview(LatencyPreview {
+        target,
+        delay_ms: request.delay_ms,
+        duration_ms: request.duration_ms,
+        max_delay_seconds: MAX_DELAY.as_secs(),
+        max_duration_seconds: MAX_EXPERIMENT_DURATION.as_secs(),
+        max_in_flight_requests: MAX_IN_FLIGHT_REQUESTS,
+        upstream_timeout_seconds: UPSTREAM_TIMEOUT.as_secs(),
+    })
+}
+
+async fn connect(path: &Path) -> io::Result<Connection> {
+    let stream = UnixStream::connect(path).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not connect to control socket {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(framed(stream))
 }
 
 fn framed(stream: UnixStream) -> Connection {

@@ -254,6 +254,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "http-body",
  "hyper-util",
  "serde",
  "serde_json",
